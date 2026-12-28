@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline PostgreSQL dependency inventory. Python 3.9+, no packages.
-python DSGVO_analyzer_csv.py schema.sql my_schema.my_procedure
-Writes DSGVO_dependencies.csv (semicolon, UTF-8 BOM). Static candidates only.
+python dependency_analyzer_csv.py schema.sql my_schema.my_procedure
+Writes dependencies.csv (semicolon, UTF-8 BOM). Static candidates only.
 """
 import argparse
 import csv
@@ -220,7 +220,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('dump',type=Path)
     p.add_argument('root',help='Schema-qualified routine name, e.g. wl_de_dsgvo.search')
-    p.add_argument('--output',type=Path,default=Path('DSGVO_dependencies.csv'))
+    p.add_argument('--output',type=Path,default=Path('dependencies.csv'))
     p.add_argument('--max-depth',type=int,default=25)
     p.add_argument('--encoding',default='utf-8-sig')
     a=p.parse_args()

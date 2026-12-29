@@ -1,0 +1,291 @@
+﻿-- SQL SERVER | PRIMA SĂPTĂMÂNĂ | CE POT INVESTIGA ÎN TEST ȘI PROD?
+-- T-SQL pentru SSMS • SQL Server 2016+ pe instanță proprie organizației
+-- Scop: verifici ce se colectează, de când, cu ce detalii și la ce ai acces.
+--
+-- 1. Conectează-te la TEST. Selectează baza DWH în lista de sus din SSMS.
+-- 2. Rulează separat fiecare bloc până la GO. În laborator alege PPM_Lab27.
+-- 3. Notează rezultatele la final. Deschide altă conexiune pentru PROD.
+-- 4. Repetă aceiași pași. Reia 02B, 04 și 07 pentru fiecare bază relevantă.
+-- Toate verificările sunt de citire. Nu pornesc joburi sau sesiuni și nu schimbă
+-- configurări. 03F poate citi multe fișiere. Rulează-l separat dacă e necesar.
+-- Dacă un query dă eroare de acces, notează mesajul și continuă cu următorul.
+-- Nu confunda „invizibil contului meu”, „dezactivat” și „fără istoric păstrat”.
+-- Păstrează rezultatele, căile și numele interne în mediul autorizat.
+
+-- 01 | INSTANCE & VERSION • Unde sunt conectată?
+-- Notează serverul, instanța, baza, ediția, versiunea și ora serverului.
+-- ProductMajorVersion: 13=2016, 14=2017, 15=2019, 16=2022, 17=2025.
+-- Pe aceeași versiune de motor două baze pot avea compatibilitate diferită.
+SELECT SERVERPROPERTY('ServerName') AS server_name,
+       SERVERPROPERTY('MachineName') AS machine_name,
+       COALESCE(CONVERT(nvarchar(128),SERVERPROPERTY('InstanceName')),N'(default)') AS instance_name,
+       SERVERPROPERTY('Edition') AS edition,
+       SERVERPROPERTY('ProductVersion') AS product_version,
+       SERVERPROPERTY('ProductMajorVersion') AS major_version,
+       DB_NAME() AS current_database, compatibility_level,
+       SYSDATETIMEOFFSET() AS server_time, SYSUTCDATETIME() AS utc_time
+FROM sys.databases WHERE database_id=DB_ID();
+GO
+
+-- 02A | SERVER PERMISSIONS • Ce văd la nivel de instanță?
+-- 1 = permisiune efectivă, 0 = nu o ai, NULL = verificare neconcludentă.
+-- Pentru XE la nivel de server, verifică în special VIEW SERVER STATE până
+-- la 2019 și VIEW SERVER PERFORMANCE STATE din 2022. Testul real e query-ul dorit.
+SELECT ORIGINAL_LOGIN() AS original_login, SUSER_SNAME() AS current_login,
+       HAS_PERMS_BY_NAME(NULL,NULL,'VIEW SERVER STATE') AS view_server_state,
+       CASE WHEN CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) >= 16
+            THEN HAS_PERMS_BY_NAME(NULL,NULL,'VIEW SERVER PERFORMANCE STATE')
+       END AS view_server_performance_state,
+       HAS_DBACCESS(N'msdb') AS msdb_access, HAS_DBACCESS(N'SSISDB') AS ssisdb_access;
+SELECT permission_name FROM sys.fn_my_permissions(NULL,'SERVER') ORDER BY permission_name;
+GO
+
+-- 02B | DATABASE PERMISSIONS • Ce văd în baza selectată?
+-- VIEW DEFINITION ajută la investigarea codului. Permisiunile pot exista și
+-- doar pentru anumite obiecte. Accesul la bază nu garantează acces la toate tabelele.
+SELECT DB_NAME() AS database_name, USER_NAME() AS database_user,
+       HAS_PERMS_BY_NAME(DB_NAME(),'DATABASE','VIEW DEFINITION') AS view_definition,
+       HAS_PERMS_BY_NAME(DB_NAME(),'DATABASE','VIEW DATABASE STATE') AS view_database_state;
+SELECT permission_name FROM sys.fn_my_permissions(NULL,'DATABASE') ORDER BY permission_name;
+GO
+
+-- 03A | XE MONITORING ENABLED • Ce sesiuni sunt configurate și care rulează?
+-- startup_state=1 indică pornire automată. RUNNING descrie momentul prezent.
+-- Dacă system_health nu e vizibilă, verifică întâi accesul. O sesiune oprită
+-- poate avea încă fișiere istorice pe disc.
+SELECT s.name, s.startup_state, x.create_time AS active_since,
+       CASE WHEN x.address IS NULL THEN 'STOPPED' ELSE 'RUNNING' END AS status
+FROM sys.server_event_sessions s
+LEFT JOIN sys.dm_xe_sessions x ON x.name=s.name
+ORDER BY s.name;
+GO
+
+-- 03B | XE EVENTS & ACTIONS • Ce captează system_health?
+-- Un eveniment poate avea mai multe rânduri, câte unul pentru fiecare action.
+-- Caută wait_info, error_reported și xml_deadlock_report. Vezi dacă se colectează
+-- session_id și sql_text. Pentru altă sesiune schimbă numele în WHERE.
+SELECT e.package, e.name AS event_name, a.name AS action_name
+FROM sys.server_event_sessions s
+JOIN sys.server_event_session_events e ON e.event_session_id=s.event_session_id
+LEFT JOIN sys.server_event_session_actions a
+  ON a.event_session_id=e.event_session_id AND a.event_id=e.event_id
+WHERE s.name=N'system_health'
+ORDER BY e.name,a.name;
+GO
+
+-- 03C | XE PREDICATES • Ce condiții trebuie să îndeplinească un eveniment?
+-- NULL = fără filtru explicit pe acel eveniment. Citește expresia completă.
+-- Exemplu: pentru wait_info, duration > 30000 înseamnă peste 30 secunde.
+-- Verifică și tipul de wait. Unitățile diferă între evenimente.
+-- Configurația actuală singură nu dovedește ce era activ la data incidentului.
+SELECT e.name AS event_name,e.predicate AS filter_condition
+FROM sys.server_event_sessions s
+JOIN sys.server_event_session_events e ON e.event_session_id=s.event_session_id
+WHERE s.name=N'system_health' ORDER BY e.name;
+GO
+
+-- 03D | XE TARGETS • Memorie sau disc?
+-- ring_buffer = RAM. event_file = fișiere .xel. active_now=1 confirmă target
+-- activ. Pentru event_file verifică fișierul curent și apoi istoricul prin 03F.
+SELECT t.name AS target_name,
+       CASE WHEN rt.target_name IS NULL THEN 0 ELSE 1 END AS active_now,
+       CASE WHEN t.name=N'event_file' THEN
+       file_info.doc.value('(/EventFileTarget/File/@name)[1]','nvarchar(4000)')
+       END AS current_file
+FROM sys.server_event_sessions s
+JOIN sys.server_event_session_targets t ON s.event_session_id=t.event_session_id
+LEFT JOIN sys.dm_xe_sessions x ON x.name=s.name
+LEFT JOIN sys.dm_xe_session_targets rt ON rt.event_session_address=x.address AND rt.target_name=t.name
+OUTER APPLY (SELECT TRY_CAST(CASE WHEN t.name=N'event_file' THEN rt.target_data END AS xml) AS doc) file_info
+WHERE s.name=N'system_health';
+GO
+
+-- 03E | XE RETENTION • Cât spațiu e configurat pentru fișiere?
+-- filename = calea sau numele configurat. max_file_size este în MB.
+-- max_rollover_files limitează fișierele păstrate la rotație. Nu garantează zile.
+-- Se văd setările explicite. O opțiune absentă nu înseamnă valoarea zero.
+SELECT s.name AS session_name,t.name AS target_name,f.name AS parameter_name,
+       f.value AS parameter_value
+FROM sys.server_event_sessions s
+JOIN sys.server_event_session_targets t ON s.event_session_id=t.event_session_id
+LEFT JOIN sys.server_event_session_fields f
+  ON f.event_session_id=t.event_session_id AND f.object_id=t.target_id
+WHERE s.name=N'system_health' AND t.name=N'event_file'
+ORDER BY f.name;
+GO
+
+-- 03F | XE FILE ACCESS & COVERAGE • Pot citi .xel? Ce interval e disponibil?
+-- SQL Server 2017+. Masca simplă caută în directorul implicit al instanței.
+-- Pentru alt director folosește calea de pe SERVER din 03D și prefixul din 03E,
+-- de exemplu N'D:\XE\system_health*.xel'. Nu folosi calea de pe laptopul client.
+-- Dacă nu poți citi, verifică separat drepturile SQL, calea și accesul serviciului
+-- la fișiere. Nu deduce că au fost suprascrise numai din lipsa unui eveniment.
+-- MIN/MAX sunt limite observate, nu dovada că nu există goluri.
+DECLARE @Files nvarchar(4000)=N'system_health*.xel';
+SELECT object_name AS event_name,COUNT_BIG(*) AS events_found,
+       COUNT(DISTINCT file_name) AS files_with_event,
+       MIN(timestamp_utc) AS first_utc,MAX(timestamp_utc) AS last_utc
+FROM sys.fn_xe_file_target_read_file(@Files,NULL,NULL,NULL)
+GROUP BY object_name ORDER BY last_utc DESC;
+GO
+-- SQL Server 2016: în locul lui 03F folosește calea completă și extrage ora din XML.
+-- Exemplul următor este comentat. Adaptează directorul înainte de utilizare.
+/*
+;WITH E AS (
+ SELECT object_name, CAST(event_data AS xml) AS x
+ FROM sys.fn_xe_file_target_read_file(N'D:\XE\system_health*.xel',NULL,NULL,NULL)
+), P AS (
+ SELECT object_name,x.value('(/event/@timestamp)[1]','datetime2(7)') AS utc_time FROM E
+)
+SELECT object_name,COUNT_BIG(*) AS events_found,MIN(utc_time) AS first_utc,
+       MAX(utc_time) AS last_utc FROM P GROUP BY object_name;
+*/
+
+-- 04A | QUERY STORE • Colectează acum în baza DWH?
+-- READ_WRITE = colectare activă conform politicii. READ_ONLY = verifică readonly_reason
+-- și spațiul. OFF = colectare oprită. Compară desired_state_desc cu actual_state_desc.
+-- stale_query_threshold_days este pragul de curățare după vechime. Spațiul,
+-- politica de captură și curățarea manuală pot limita istoricul disponibil.
+SELECT DB_NAME() AS database_name,desired_state_desc,actual_state_desc,readonly_reason,
+       query_capture_mode_desc,interval_length_minutes,stale_query_threshold_days,
+       current_storage_size_mb,max_storage_size_mb,size_based_cleanup_mode_desc
+FROM sys.database_query_store_options;
+GO
+
+-- 04B | QUERY STORE COVERAGE • Cât de vechi sunt statisticile vizibile?
+-- Aceste date sunt agregate pe intervale. Nu identifică toate execuțiile
+-- individuale și nici utilizatorul care le-a lansat. Zero rânduri de statistici
+-- poate însemna o bază nouă, captură selectivă sau istoric deja curățat.
+SELECT DB_NAME() AS database_name, COUNT_BIG(*) AS statistics_rows,
+       MIN(first_execution_time) AS oldest_execution,
+       MAX(last_execution_time) AS latest_execution
+FROM sys.query_store_runtime_stats;
+GO
+
+-- 05A | SQL SERVER AGENT • Care sunt limitele istoricului?
+-- Verificare opțională de citire. Procedura internă este nedocumentată și poate
+-- fi restricționată. Dacă politica nu permite, folosește direct interfața SSMS.
+-- Object Explorer > SQL Server Agent > Properties > History. Închide cu Cancel.
+-- Caută jobhistory_max_rows (total) și jobhistory_max_rows_per_job (per job).
+-- Limitele sunt în rânduri. Un job cu mulți pași poate consuma multe rânduri
+-- pentru o singură rulare. Verifică separat dacă există joburi de curățare.
+EXEC msdb.dbo.sp_get_sqlagent_properties;
+GO
+
+-- 05B | AGENT HISTORY • Ce execuții mai văd pentru fiecare job?
+-- step_id=0 este sumarul jobului. Celelalte rânduri sunt pași.
+-- Datele sunt locale serverului, nu UTC. NULL = niciun sumar vizibil.
+-- Verifică și SSIS Server Maintenance Job, dacă există pe această instanță.
+SELECT j.name AS job_name,j.enabled,
+       COUNT_BIG(h.instance_id) AS all_history_rows,
+       COUNT_BIG(CASE WHEN h.step_id=0 THEN 1 END) AS summary_rows,
+       MIN(CASE WHEN h.step_id=0 THEN d.started END) AS first_start_local,
+       MAX(CASE WHEN h.step_id=0 THEN d.started END) AS last_start_local
+FROM msdb.dbo.sysjobs j
+LEFT JOIN msdb.dbo.sysjobhistory h ON h.job_id=j.job_id
+CROSS APPLY (VALUES(TRY_CONVERT(datetime2(0),
+       STUFF(STUFF(CONVERT(varchar(8),h.run_date),5,0,'-'),8,0,'-')+'T'+
+       STUFF(STUFF(RIGHT('000000'+CONVERT(varchar(6),h.run_time),6),3,0,':'),6,0,':'),126))) d(started)
+GROUP BY j.job_id,j.name,j.enabled ORDER BY j.name;
+GO
+
+-- 05C | AGENT CLEANUP • Există pași care apelează explicit curățarea istoricului?
+-- Indiciu textual. Nu detectează toate procedurile intermediare sau comenzile externe.
+SELECT j.name AS job_name,j.enabled,st.step_id,st.step_name
+FROM msdb.dbo.sysjobs j JOIN msdb.dbo.sysjobsteps st ON st.job_id=j.job_id
+WHERE st.command LIKE N'%sp_purge_jobhistory%' ORDER BY 1,3;
+GO
+
+-- 06A | SSISDB • Există catalogul și îl pot deschide?
+-- Dacă accesul nu e 1, sari la 07. Întreabă pe ce instanță se execută SSIS.
+-- Catalogul poate fi pe alt server sau proiectul poate folosi alt model de deployment.
+SELECT DB_ID(N'SSISDB') AS catalog_database_id,HAS_DBACCESS(N'SSISDB') AS can_open;
+GO
+
+-- 06B | SSISDB CONFIGURATION • Ce se păstrează și ce se loghează implicit?
+-- OPERATION_CLEANUP_ENABLED + RETENTION_WINDOW = curățarea operațiunilor și zilele.
+-- SERVER_LOGGING_LEVEL = nivel implicit. O execuție îl poate suprascrie.
+-- MAX_PROJECT_VERSIONS privește versiunile proiectului, separat de loguri.
+-- Verifică și dacă jobul de curățare rulează cu succes.
+SELECT property_name,property_value
+FROM SSISDB.catalog.catalog_properties
+WHERE property_name IN ('OPERATION_CLEANUP_ENABLED','RETENTION_WINDOW',
+ 'SERVER_LOGGING_LEVEL','SERVER_CUSTOMIZED_LOGGING_LEVEL',
+ 'VERSION_CLEANUP_ENABLED','MAX_PROJECT_VERSIONS')
+ORDER BY property_name;
+GO
+
+-- 06C | SSISDB COVERAGE • Cât istoric văd pentru fiecare proiect?
+-- created_time are offset de fus orar. Vizibilitatea poate varia după proiect.
+SELECT folder_name,project_name,COUNT_BIG(*) AS visible_executions,
+       MIN(created_time) AS first_created,MAX(created_time) AS last_created
+FROM SSISDB.catalog.executions
+GROUP BY folder_name,project_name ORDER BY 1,2;
+GO
+
+-- 06D | SSISDB LOGGING • Ce nivel a folosit concret fiecare execuție recentă?
+-- 0=None, 1=Basic, 2=Performance, 3=Verbose, 4=RuntimeLineage, 100=Customized.
+-- NULL = valoare negăsită sau invizibilă. Nu o interpreta drept 0.
+-- Se citesc doar parametrii de logging, nu valorile parametrilor de business.
+SELECT TOP (30) e.execution_id,e.folder_name,e.project_name,e.package_name,
+       e.start_time,e.end_time,e.status,
+       p.parameter_value AS logging_level,c.parameter_value AS custom_level
+FROM SSISDB.catalog.executions e
+LEFT JOIN SSISDB.catalog.execution_parameter_values p
+ ON p.execution_id=e.execution_id AND p.object_type=50 AND p.parameter_name=N'LOGGING_LEVEL'
+LEFT JOIN SSISDB.catalog.execution_parameter_values c
+ ON c.execution_id=e.execution_id AND c.object_type=50 AND c.parameter_name=N'CUSTOMIZED_LOGGING_LEVEL'
+ORDER BY e.execution_id DESC;
+GO
+
+-- 07A | CUSTOM ETL AUDIT • Unde își scrie DWH-ul propriul istoric?
+-- Căutare după nume de tabel, schemă sau coloane. Inspectează candidații manual.
+-- În laborator urmărește dbo.RunLog, FinishedUTC, RowsLoaded și Total.
+SELECT s.name AS schema_name,t.name AS table_name,c.name AS column_name,
+       TYPE_NAME(c.user_type_id) AS data_type
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id
+JOIN sys.columns c ON c.object_id=t.object_id
+WHERE t.is_ms_shipped=0 AND
+ (s.name IN ('audit','log','logging','etl','control')
+  OR t.name LIKE '%log%' OR t.name LIKE '%audit%' OR t.name LIKE '%history%'
+  OR t.name LIKE '%batch%' OR t.name LIKE '%execution%' OR t.name LIKE '%control%'
+  OR EXISTS (SELECT 1 FROM sys.columns k WHERE k.object_id=t.object_id AND
+     k.name IN ('RunID','BatchID','ExecutionID','RowsLoaded','RowsInserted','LoadDate','ErrorMessage')))
+ORDER BY s.name,t.name,c.column_id;
+GO
+
+-- 07B | AUDIT DEPENDENCIES • Cine referențiază tabela găsită?
+-- Înlocuiește dbo.RunLog cu numele complet al candidatului din 07A.
+-- Verifică în cod INSERT, UPDATE, DELETE sau TRUNCATE. Referința singură
+-- nu confirmă scrierea. SSIS și SQL dinamic pot lipsi din acest rezultat.
+DECLARE @AuditTable nvarchar(517)=N'dbo.RunLog';
+SELECT DISTINCT OBJECT_SCHEMA_NAME(d.referencing_id) AS module_schema,
+       OBJECT_NAME(d.referencing_id) AS module_name,o.type_desc
+FROM sys.sql_expression_dependencies d JOIN sys.objects o ON o.object_id=d.referencing_id
+WHERE d.referenced_class=1 AND d.referencing_class=1
+  AND d.referenced_id=OBJECT_ID(@AuditTable,'U')
+ORDER BY 1,2;
+GO
+
+-- 07C | LAB ONLY • Cât istoric există în dbo.RunLog?
+-- Doar pe PPM_Lab27. În alt DWH adaptează tabela, coloanele și sensul timestamp-ului.
+-- RunLog înregistrează publicările reușite. Nu poți număra eșecurile din el.
+IF DB_NAME()=N'PPM_Lab27' AND OBJECT_ID(N'dbo.RunLog','U') IS NOT NULL
+    SELECT COUNT_BIG(*) AS successful_loads, MIN(FinishedUTC) AS first_utc,
+           MAX(FinishedUTC) AS last_utc FROM dbo.RunLog;
+GO
+
+-- FIȘĂ DE COMPARAȚIE | Completează separat pentru TEST și PROD
+-- Verificare                     TEST                  PROD
+-- Data verificării / fus orar
+-- Instanță / versiune / ediție
+-- Bază / compatibility_level
+-- Permisiuni și acces lipsă
+-- XE activ / evenimente / filtre
+-- XE target / limite / interval UTC
+-- Query Store stare / prag / istoric
+-- Agent limite / prima rulare vizibilă a jobului ETL
+-- SSISDB retenție / logging implicit și efectiv
+-- Audit ETL / cine scrie / ce lipsește
+-- Ce pot demonstra despre ultima încărcare?
+-- Ce informații trebuie cerute DBA-ului?

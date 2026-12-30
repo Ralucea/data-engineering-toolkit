@@ -2,7 +2,7 @@
 
 A quick reference for tracing data from SQL Server through SSIS and Analysis Services to Power BI. External references point to Microsoft Learn.
 
-[SQL Server](#sql-server) · [Troubleshooting](#troubleshooting) · [ETL and scheduling](#etl-and-scheduling) · [SSIS lab](#ssis-lab) · [Cubes and MDX](#cubes-and-mdx) · [Power BI](#power-bi)
+[SQL Server](#sql-server) · [Troubleshooting](#troubleshooting) · [ETL and scheduling](#etl-and-scheduling) · [SSIS](#ssis) · [Cubes and MDX](#cubes-and-mdx) · [Power BI](#power-bi)
 
 > SQL Server links default to SQL Server 2025 (17.x). Use the version selector on Microsoft Learn to match the instance you are investigating.
 
@@ -31,60 +31,53 @@ A quick reference for tracing data from SQL Server through SSIS and Analysis Ser
 | [SSIS Catalog (SSISDB)](https://learn.microsoft.com/en-us/sql/integration-services/catalog/ssis-catalog?view=sql-server-ver17) | Investigate deployed projects, execution messages and logging settings. |
 | [Integration Services (SSIS)](https://learn.microsoft.com/en-us/sql/integration-services/sql-server-integration-services?view=sql-server-ver17) | Follow control flow, data flow, transformations and column mappings. |
 
-## SSIS lab
+## SSIS
 
-**Can the package succeed without publishing data?** Yes. In this lab, a failed volume check returns `False`. The validation task succeeds if it runs the query and maps the result correctly. The condition on the next arrow then skips publication.
+Start with the last affected run. Record the report period, expected refresh time and the first missing or incorrect value. Inspect the deployed version before running anything locally. A rerun may overwrite staging data or publish a second time.
 
-### Reopen and inspect the package
+### What actually ran?
 
-1. In Visual Studio, choose **File → Open → Project/Solution** and open the `PPM_DWH` solution.
-2. In **Solution Explorer → PPM_ETL → SSIS Packages**, open `02_Reload_Orchestrated.dtsx` and select **Control Flow**.
-3. Right-click the design surface and select **Variables**. Check that `User::DQPassed` is a package-level Boolean with an initial value of `False`.
-4. Double-click each task to inspect its connection and SQL. Double-click the second green arrow to inspect the publication rule.
-
-| Task | What to check |
+| Question | Where to look |
 | --- | --- |
-| `01_Load_Staging` | Load `ppm.Booking` into `stg.Booking`. Keep `TRUNCATE` and `INSERT` in one explicit transaction. |
-| `02_Validate_Volume` | Compare the current count with the last accepted count in `stg.LoadLog`. Record every check. Set **ResultSet → Single row** and map result column `0` to `User::DQPassed` for OLE DB. |
-| `03_Publish_DWH` | Run `EXEC dw.Publish;` only when the incoming constraint uses **Expression and Constraint**, **Success** and `@[User::DQPassed] == TRUE`. |
+| What started the load? | In SSMS, open **SQL Server Agent → Jobs → View History** for the relevant job. Expand the run and inspect each step. For a scheduled package, check **Job Properties → Steps → Edit** for the package source, path and execution options. |
+| Which package ran on the server? | For catalog deployments, open **Integration Services Catalogs → SSISDB → Reports → Standard Reports → All Executions**. Match the folder, project, package and start time. Open **Overview** and **All Messages** for that execution ID. |
+| What if the run is missing from SSISDB? | Check whether the job calls a file, an MSDB package, a script or another package. Confirm the server, permissions and history retention before concluding that the load never ran. |
+| Which database did it use? | Follow the task's connection manager. Check expressions, project and package parameters, environment references and job overrides. Record the resolved server and database without copying credentials. |
+| Does the local package match the run? | Compare the deployment version with the source revision. In Visual Studio, select the Control Flow background and inspect **Properties → Name**. The internal package name can differ from the file name. |
 
-### Test the publication rule
+### How do I trace a value from source to target?
 
-Use the local `PPM_Lab27` database with 122 source rows and an accepted baseline of 122 in `stg.LoadLog`. The check accepts at least 70% of the last accepted volume. Without a baseline, it rejects the load.
+1. In Visual Studio, open **Solution Explorer → SSIS Packages** and double-click the package. In **Control Flow**, follow incoming arrows backwards from the task that writes the target.
+2. For an **Execute SQL Task**, open **General**. Check **Connection**, **SQLSourceType** and **SQLStatement**. Follow a file or variable if the SQL is supplied indirectly. For a stored procedure, inspect its definition and nested calls in SSMS.
+3. For a **Data Flow Task**, double-click the task. Inspect the source query, transformations, lookup matches, error outputs and destination column mappings. Check where rows can be filtered, duplicated or redirected.
+4. For an **Execute Package Task**, follow the child package and parameter bindings. Check loop and sequence containers for repeated execution or shared settings.
+5. For a text search, right-click the package in Solution Explorer and choose **View Code**. Search for `DTS:ObjectName`, `SqlStatementSource` or the target table. Resolve expressions and dynamic SQL separately.
 
-For each run, choose **File → Save All**, then right-click `02_Reload_Orchestrated.dtsx` in Solution Explorer and choose **Execute Package**. Check the filename in **Output** and task starts in **Progress** or **Execution Results**.
+### Why did a task never start?
 
-| Test | Staging rows | Reference | DQPassed | Expected change in dbo.RunLog |
-| --- | ---: | ---: | ---: | --- |
-| Full load | 122 | 122 | 1 | One new row |
-| Limit the staging query to `SELECT TOP (20) ... ORDER BY EntryID` | 20 | 122 | 0 | No new row |
-| Repeat the limited load | 20 | 122 | 0 | No new row |
-| Restore the original query and rerun | 122 | 122 | 1 | One new row |
+Open **Progress** during debugging or **Execution Results** afterwards. A validation event alone does not establish that a task ran. Look for its start event and verify the target independently.
 
-The repeated rejection tests whether the baseline stays at 122. Change only the staging query and leave the source data intact.
-
-Run these checks in SSMS before and after each test.
-
-```sql
-USE PPM_Lab27;
-
-SELECT COUNT(*) AS StagingRows FROM stg.Booking;
-
-SELECT TOP (5) LoadID, LoadTimestamp, RowsLoaded, ReferenceRows, DQPassed
-FROM stg.LoadLog
-ORDER BY LoadID DESC;
-
-SELECT COUNT(*) AS Publications FROM dbo.RunLog;
-```
-
-### Troubleshoot by symptom
-
-| Symptom | What to inspect on Microsoft Learn |
+| Check | How to interpret it |
 | --- | --- |
-| The package name in the log differs from the filename | In [SSIS Designer](https://learn.microsoft.com/en-us/sql/integration-services/ssis-designer?view=sql-server-ver17), select the Control Flow background and check **Properties → Name**. In **View Code**, inspect the root `DTS:ObjectName`. |
-| The validation result never reaches the variable | Check [Execute SQL Task](https://learn.microsoft.com/en-us/sql/integration-services/control-flow/execute-sql-task?view=sql-server-ver17) result mappings and [variable scope](https://learn.microsoft.com/en-us/sql/integration-services/integration-services-ssis-variables?view=sql-server-ver17). |
-| A task was validated but never started | Inspect [precedence constraints](https://learn.microsoft.com/en-us/sql/integration-services/control-flow/precedence-constraints?view=sql-server-ver17) and use [breakpoints](https://learn.microsoft.com/en-us/sql/integration-services/troubleshooting/debugging-control-flow?view=sql-server-ver17) to check the runtime value. |
-| Staging is empty after an SQL error | Review [SET XACT_ABORT](https://learn.microsoft.com/en-us/sql/t-sql/statements/set-xact-abort-transact-sql?view=sql-server-ver17) and [TRY…CATCH](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/try-catch-transact-sql?view=sql-server-ver17). In this lab, roll back the open transaction and use [THROW](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/throw-transact-sql?view=sql-server-ver17) to propagate the error to SSIS. |
+| Incoming arrow | Double-click it. **Success**, **Failure** and **Completion** refer to the preceding task's execution result. |
+| Expression | **Expression and Constraint** requires both tests to pass. **Expression or Constraint** allows either one. A successful SQL check can return `False` and prevent the next task from starting. |
+| Multiple incoming arrows | **Logical AND** requires all incoming conditions to pass. **Logical OR** requires at least one. Check the enclosing container too. |
+| Value returned by SQL | For a single value over OLE DB, check **General → ResultSet → Single row**. Under **Result Set**, column ordinal `0` maps the first column to the selected variable. **Parameter Mapping** handles SQL parameters. |
+| Variable scope and value | Right-click the Control Flow background and choose **Variables**. Check scope, type and expressions. In a test environment, use **Edit Breakpoints** on the producing task and inspect the variable at **OnPostExecute** in **Debug → Windows → Locals**. |
+
+### Did the failed load leave partial data?
+
+Identify the last committed write before retrying. An Execute SQL Task can contain several statements. Under autocommit, a successful `TRUNCATE` can remain committed when a later `INSERT` fails.
+
+- Check explicit transaction boundaries and the **TransactionOption** settings of the package, containers and tasks.
+- Inspect error handlers for rollback and error propagation. A SQL `CATCH` block that rolls back and returns normally can let SSIS continue with old data.
+- Compare the source, staging and target for the same business period. Reconcile counts and totals after accounting for filters and aggregation. Check whether a retry appends, replaces or merges data.
+
+### Microsoft Learn
+
+- **Designer** · [SSIS Designer](https://learn.microsoft.com/en-us/sql/integration-services/ssis-designer?view=sql-server-ver17) · [Variables](https://learn.microsoft.com/en-us/sql/integration-services/integration-services-ssis-variables?view=sql-server-ver17) · [Debugging and breakpoints](https://learn.microsoft.com/en-us/sql/integration-services/troubleshooting/debugging-control-flow?view=sql-server-ver17)
+- **Execution** · [Execute SQL Task](https://learn.microsoft.com/en-us/sql/integration-services/control-flow/execute-sql-task?view=sql-server-ver17) · [Precedence constraints](https://learn.microsoft.com/en-us/sql/integration-services/control-flow/precedence-constraints?view=sql-server-ver17) · [Expressions](https://learn.microsoft.com/en-us/sql/integration-services/expressions/integration-services-ssis-expressions?view=sql-server-ver17)
+- **Recovery** · [SET XACT_ABORT](https://learn.microsoft.com/en-us/sql/t-sql/statements/set-xact-abort-transact-sql?view=sql-server-ver17) · [TRY and CATCH](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/try-catch-transact-sql?view=sql-server-ver17) · [THROW](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/throw-transact-sql?view=sql-server-ver17)
 
 ## Cubes and MDX
 
